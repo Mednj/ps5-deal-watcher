@@ -42,7 +42,8 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: test
     runs-on: [self-hosted, Linux, X64, ps5-deal-watcher]
-    timeout-minutes: 20
+    # A cold Docker cache makes the server reinstall the browser image's packages.
+    timeout-minutes: 60
     steps:
       - name: Check out tested commit
         uses: actions/checkout@v4

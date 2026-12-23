@@ -1,7 +1,9 @@
 FROM python:3.13-slim@sha256:7c61056e61ac89e852de05f3dc6fa51a6dd2181797bceed46aa725dd7cb2cd3b
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp/browser-home
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends chromium xvfb x11vnc novnc websockify && rm -rf /var/lib/apt/lists/*
+# eatmydata skips the disk flush after every small file: on the home server each one
+# takes about 65 ms, and this install did not finish in 20 minutes without it.
+RUN apt-get update && apt-get install -y --no-install-recommends eatmydata && eatmydata apt-get install -y --no-install-recommends chromium xvfb x11vnc novnc websockify && rm -rf /var/lib/apt/lists/*
 # Container policy blocks Chromium's namespace sandbox; --no-sandbox is paired
 # with a capability-free, no-new-privileges browser container in compose.yaml.
 COPY requirements.lock requirements.browser.lock ./
