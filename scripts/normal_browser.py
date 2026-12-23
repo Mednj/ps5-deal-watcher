@@ -71,7 +71,7 @@ def normal_context(playwright,profile):
     browser=None
     process=subprocess.Popen(chromium_command(profile,port),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     try:
-        deadline=time.monotonic()+30
+        deadline=time.monotonic()+float(os.environ.get('LEBONCOIN_LAUNCH_TIMEOUT','60'))
         endpoint='http://127.0.0.1:'+str(port)
         while True:
             if process.poll() is not None:raise RuntimeError('Ordinary Chromium exited before attachment')
