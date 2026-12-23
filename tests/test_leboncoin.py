@@ -58,3 +58,15 @@ def test_browser_connection_payload_dedup_budget_and_block(monkeypatch):
             'status': 'blocked', 'message': '403', 'retry_after': 86400})), **kwargs))
     outcome = sources.check_leboncoin([('Elden Ring PS5', 5000)])
     assert outcome.status == 'blocked' and outcome.retry_after == 86400 and not outcome.listings
+
+
+def test_skipped_search_is_named_while_the_others_are_ingested(monkeypatch):
+    real_client = httpx.Client
+    monkeypatch.setattr(sources.httpx, 'Client', lambda **kwargs: real_client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={
+            'status': 'experimental', 'items': [card()], 'searches': [
+                {'query': 'Elden Ring PS5', 'status': 'complete', 'pages': 1, 'cards': 1},
+                {'query': 'Thermal Paste PS5', 'status': 'format-change', 'message': 'Thermal Paste PS5: no cards.'}]})), **kwargs))
+    outcome = sources.check_leboncoin([('Elden Ring PS5', 5000), ('Thermal Paste PS5', 5000)])
+    assert outcome.status == 'experimental' and len(outcome.listings) == 1
+    assert 'Skipped this time, the others were checked: Thermal Paste PS5: no cards.' in outcome.message

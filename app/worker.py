@@ -11,6 +11,18 @@ from .models import Watch, Listing
 from .matching import eligible, manual_check
 
 STOP=False
+# Longest pause after ordinary failures (unreadable page, slow browser start, timeout).
+# Refusals by the site (blocked, challenge, rate-limited) keep their full-day pause.
+FAILURE_PAUSE_CAP={'leboncoin':3600}
+SITE_REFUSALS=('blocked','challenge','rate-limited')
+
+def failure_backoff(source_id, status, failures, interval, retry_after):
+    backoff=max(retry_after,min(86400,interval*2**min(failures,5)))
+    if status in SITE_REFUSALS:
+        return max(backoff,86400) if status!='rate-limited' or failures>=3 else backoff
+    cap=FAILURE_PAUSE_CAP.get(source_id)
+    if cap:return min(backoff,cap)
+    return max(backoff,86400) if failures>=3 else backoff
 
 def vinted_interval(config):
     """Optional deployment override; retain source backoff on failures."""
@@ -83,8 +95,7 @@ def tick(now=None,checker=sources.check):
                 failures=0 if success else source['failures']+1
                 interval=max(sources.MIN_INTERVAL[source_id],min(w.interval_minutes*60 for _,w,_ in interested))
                 if source_id=='vinted' and vinted_interval(config):interval=vinted_interval(config)
-                backoff=max(outcome.retry_after,min(86400,interval*2**min(failures,5))) if failures else interval
-                if outcome.status in ('blocked','challenge') or failures>=3:backoff=max(backoff,86400)
+                backoff=failure_backoff(source_id,outcome.status,failures,interval,outcome.retry_after) if failures else interval
                 next_at=finished+backoff+(0 if success and source_id in ('dealabs','vinted','leboncoin') else random.uniform(1,30))
                 with db.connect() as conn:
                     if success:
@@ -148,6 +159,9 @@ def recover_restart():
         if db.settings(conn).get('manual_check_running')=='1':
             db.setting(conn,'manual_check_requested',1)
         db.setting(conn,'manual_check_running',0)
+        # A longer pause saved by an earlier version ends now; refusals keep theirs.
+        for source_id,cap in FAILURE_PAUSE_CAP.items():
+            conn.execute("UPDATE sources SET next_at=? WHERE id=? AND status IN ('error','format-change') AND next_at>?",(now,source_id,now+cap+60))
         conn.execute("UPDATE runs SET ended_at=?,status='interrupted',message='Worker restarted during check; queued for retry.' WHERE ended_at IS NULL",(now,))
         conn.execute("DELETE FROM leases WHERE name='scheduler' OR name LIKE 'source:%'")
         conn.execute('UPDATE sources SET next_at=MIN(next_at,?) WHERE id IN (SELECT source FROM runs WHERE ended_at=? AND status=?)',(now,now,'interrupted'))

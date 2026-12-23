@@ -212,3 +212,24 @@ def test_money_validation_and_ssrf():
     for value in ['NaN','-1','1.234']:
         with pytest.raises(ValueError):cents(value)
     with pytest.raises(ValueError):offer(url='http://127.0.0.1/')
+
+
+@pytest.mark.parametrize('status,failures,expected',[
+    ('error',1,600),('error',2,1200),('format-change',3,2400),('error',4,3600),('error',40,3600),
+    ('blocked',1,86400),('challenge',1,86400),('rate-limited',1,3600),('rate-limited',3,86400)])
+def test_leboncoin_pauses_for_a_day_only_when_the_site_refuses(status,failures,expected):
+    retry={'blocked':86400,'challenge':86400,'rate-limited':3600}.get(status,300)
+    assert worker.failure_backoff('leboncoin',status,failures,300,retry)==expected
+
+def test_other_sources_keep_their_pause():
+    assert worker.failure_backoff('vinted','error',2,300,0)==1200
+    assert worker.failure_backoff('vinted','error',3,300,0)==86400
+
+@pytest.mark.parametrize('status,resumes',[('error',True),('format-change',True),('blocked',False),('challenge',False)])
+def test_restart_ends_an_old_long_pause_unless_the_site_refused(status,resumes):
+    import time
+    later=time.time()+70000
+    with db.connect() as conn:conn.execute("UPDATE sources SET status=?,failures=4,next_at=? WHERE id='leboncoin'",(status,later))
+    worker.recover_restart()
+    with db.connect() as conn:next_at=conn.execute("SELECT next_at FROM sources WHERE id='leboncoin'").fetchone()[0]
+    assert (next_at<=time.time()) is resumes

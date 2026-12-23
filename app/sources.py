@@ -351,6 +351,9 @@ def check_leboncoin(queries=None):
             if searches:
                 summary='; '.join(f"{s.get('query','search')}: {s.get('status','unknown')} ({s.get('pages',0)} pages, {s.get('cards',0)} cards)" for s in searches)
                 detail=f'{detail} Searches: {summary}.'
+            if from_watches and status=='format-change':
+                # Do not let one unreadable group keep the next group waiting.
+                with db.connect() as conn:advance_query_batch(conn,'leboncoin',batch)
             return Outcome(status,detail,[],int(payload.get('retry_after',300)))
         budget=max(b for _,b in queries)
         raw_items=payload.get('items')
@@ -361,6 +364,8 @@ def check_leboncoin(queries=None):
         raw_count=len(raw_items) if isinstance(raw_items,list) else 0
         detail=f"Parsed {len(listings)} listings from {raw_count} extracted cards; {payload.get('pages_fetched','unknown')} pages fetched. {batch.describe()}. Up to {MAX_PAGES} per cheapest/newest search."
         if summary:detail+=f' Searches: {summary}.'
+        skipped=[s.get('message') or s.get('query','search') for s in payload.get('searches',[]) if s.get('status','complete')!='complete']
+        if skipped:detail+=f" Skipped this time, the others were checked: {' '.join(skipped)}"
         if not listings:detail+=' Valid search pages contained no matching cards.'
         return Outcome('experimental',detail+' Item prices; game-name matching applies.',list(listings.values()))
     except FetchError as exc:return Outcome(exc.status,exc.message,[],exc.retry_after)

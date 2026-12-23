@@ -14,12 +14,19 @@ from .leboncoin_limits import MAX_PAGES, browser_budget
 
 from fastapi import FastAPI
 from pydantic import BaseModel, Field
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
 
 from .browser_diagnostics import classify_page, emit, inspect_challenge, choose_handler
 from .interactive_challenge import attempt_slide
 from .image_puzzle import attempt_image_slider
 from .normal_browser import normal_context, chromium_probe
+
+LAUNCH_ATTEMPTS = 2
+
+
+class SkipSearch(Exception):
+    """This search cannot be read; the other searches of the check go on."""
+
 
 app = FastAPI()
 lock = threading.Lock()
@@ -78,6 +85,16 @@ def browser_profile(playwright, mode):
             finally:
                 context.close()
 
+def open_browser(sessions, playwright, mode, run_id, started):
+    """Start Chromium, once more if it fails: a busy disk can make one start too slow."""
+    for attempt in range(1,LAUNCH_ATTEMPTS+1):
+        try:
+            return sessions.enter_context(browser_profile(playwright,mode))
+        except Exception as exc:
+            emit(run_id,'launch_failed',started,attempt=attempt,error_type=type(exc).__name__)
+            if attempt==LAUNCH_ATTEMPTS:raise
+            time.sleep(5)
+
 @app.post('/search')
 def search(request: Searches):
     run_id=uuid.uuid4().hex[:12]
@@ -120,134 +137,163 @@ def search(request: Searches):
                     summaries.append(summary)
                     set_status(query=query.name,query_index=query_index,sort=None,page=None,
                                stage='starting_query',cards_so_far=len(items),searches=summaries)
-                    for sort, order in [('price', 'asc'), ('time', 'desc')]:
-                        sort_summary={'pages':0,'cards':0,'status':'running','stop_reason':None}
-                        summary['sorts'][sort]=sort_summary
-                        if time.monotonic() >= deadline:
-                            emit(run_id,'deadline_exceeded',started)
-                            return fail('error',f"{query.name}: total search budget expired before {sort} results.")
-                        if context is not None and os.environ.get('LEBONCOIN_BROWSER_MODE','normal')!='normal':
-                            delay=random.SystemRandom().randint(6000,10000)
-                            emit(run_id,'pacing_pause',started,stage='between_searches',duration_ms=delay)
-                            page.wait_for_timeout(delay)
-                        if context is None or mode == 'fresh':
-                            sessions.close()
-                            phase='launch'
-                            context=sessions.enter_context(browser_profile(p,mode))
-                            emit(run_id,'profile_loaded',started,persistent=mode=='persistent',query_index=query_index,sort=sort,cookie_count=len(context.cookies()))
-                            emit(run_id,'browser_ready',started,launch_mode=os.environ.get('LEBONCOIN_BROWSER_MODE','normal'),version=context.browser.version,display_ready=Path('/tmp/.X11-unix/X99').exists())
-                            page=context.pages[0] if context.pages else context.new_page()
-                        tracker=PageTracker()
-                        for page_number in range(1,request.pages+1):
+                    try:
+                        for sort, order in [('price', 'asc'), ('time', 'desc')]:
+                            sort_summary={'pages':0,'cards':0,'status':'running','stop_reason':None}
+                            summary['sorts'][sort]=sort_summary
                             if time.monotonic() >= deadline:
-                                emit(run_id,'deadline_exceeded',started,pages_fetched=len(coverage))
-                                return fail('error',f"{query.name}: time budget expired at {sort} page {page_number} after {len(coverage)} pages; diagnostics {run_id}.")
-                            set_status(query=query.name,query_index=query_index,sort=sort,page=page_number,
-                                       stage='loading_page',cards_so_far=len(items),searches=summaries)
-                            phase='navigation'
-                            delay=random.SystemRandom().randint(1200,2500)
-                            emit(run_id,'pacing_pause',started,stage='before_navigation',duration_ms=delay)
-                            page.wait_for_timeout(delay)
-                            response = page.goto(search_url(query.name,query.budget,sort,order,page_number),
-                                                 wait_until='domcontentloaded', timeout=15000)
-                            status = response.status if response else 0
-                            emit(run_id,'navigation_response',started,query_index=query_index,sort=sort,page_number=page_number,http_status=status,datadome_header_present=bool(response and any('datadome' in h for h in response.headers)))
-                            # An HTTP access denial is already conclusive. Do not inspect
-                            # or interact with a challenge after the source has refused
-                            # the request; stop this run and let the normal backoff apply.
-                            if status in (401, 403, 429):
-                                kind='rate-limited' if status == 429 else 'blocked'
-                                return fail(kind,f"{query.name}: Leboncoin returned HTTP {status} on {sort} page {page_number}; request stopped without challenge interaction; diagnostics {run_id}.",86400 if status!=429 else 3600)
-                            delay=random.SystemRandom().randint(8500,11500)
-                            emit(run_id,'pacing_pause',started,stage='page_settle',duration_ms=delay)
-                            page.wait_for_timeout(delay)
-                            phase='page_inspection'
-                            flags=classify_page(page.locator('body').inner_text(timeout=3000)[:20000],page.title(),[f.url for f in page.frames])
-                            emit(run_id,'page_inspected',started,**flags)
-                            challenge=inspect_challenge(page)
-                            enabled=os.environ.get('LEBONCOIN_INTERACTIVE_SOLVER')=='true'
-                            handler=choose_handler(challenge['challenge_kind'],enabled)
-                            emit(run_id,'challenge_classified',started,handler=handler,**challenge)
-                            if handler=='wait' and status!=429:
-                                phase='automatic_check'
-                                until=min(deadline,time.monotonic()+12)
-                                while time.monotonic()<until and challenge['challenge_blocking']:
-                                    page.wait_for_timeout(750)
-                                    challenge=inspect_challenge(page)
-                                handler=choose_handler(challenge['challenge_kind'],enabled)
-                                emit(run_id,'automatic_check_finished',started,handler=handler,**challenge)
-                                if not challenge['challenge_blocking'] and page.locator('a[href*="/ad/jeux_video/"]:visible').count():status=200
-                            if handler in ('slider','image_slider') and status!=429:
-                                phase='interactive_challenge'
-                                solver=attempt_slide if handler=='slider' else attempt_image_slider
-                                outcome=solver(page,emit,run_id,started)
+                                emit(run_id,'deadline_exceeded',started)
+                                return fail('error',f"{query.name}: total search budget expired before {sort} results.")
+                            if context is not None and os.environ.get('LEBONCOIN_BROWSER_MODE','normal')!='normal':
+                                delay=random.SystemRandom().randint(6000,10000)
+                                emit(run_id,'pacing_pause',started,stage='between_searches',duration_ms=delay)
+                                page.wait_for_timeout(delay)
+                            if context is None or mode == 'fresh':
+                                sessions.close()
+                                phase='launch'
+                                context=open_browser(sessions,p,mode,run_id,started)
+                                emit(run_id,'profile_loaded',started,persistent=mode=='persistent',query_index=query_index,sort=sort,cookie_count=len(context.cookies()))
+                                emit(run_id,'browser_ready',started,launch_mode=os.environ.get('LEBONCOIN_BROWSER_MODE','normal'),version=context.browser.version,display_ready=Path('/tmp/.X11-unix/X99').exists())
+                                page=context.pages[0] if context.pages else context.new_page()
+                            tracker=PageTracker()
+                            for page_number in range(1,request.pages+1):
+                                if time.monotonic() >= deadline:
+                                    emit(run_id,'deadline_exceeded',started,pages_fetched=len(coverage))
+                                    return fail('error',f"{query.name}: time budget expired at {sort} page {page_number} after {len(coverage)} pages; diagnostics {run_id}.")
+                                set_status(query=query.name,query_index=query_index,sort=sort,page=page_number,
+                                           stage='loading_page',cards_so_far=len(items),searches=summaries)
+                                phase='navigation'
+                                delay=random.SystemRandom().randint(1200,2500)
+                                emit(run_id,'pacing_pause',started,stage='before_navigation',duration_ms=delay)
+                                page.wait_for_timeout(delay)
+                                response = page.goto(search_url(query.name,query.budget,sort,order,page_number),
+                                                     wait_until='domcontentloaded', timeout=15000)
+                                status = response.status if response else 0
+                                emit(run_id,'navigation_response',started,query_index=query_index,sort=sort,page_number=page_number,http_status=status,datadome_header_present=bool(response and any('datadome' in h for h in response.headers)))
+                                # An HTTP access denial is already conclusive. Do not inspect
+                                # or interact with a challenge after the source has refused
+                                # the request; stop this run and let the normal backoff apply.
+                                if status in (401, 403, 429):
+                                    kind='rate-limited' if status == 429 else 'blocked'
+                                    return fail(kind,f"{query.name}: Leboncoin returned HTTP {status} on {sort} page {page_number}; request stopped without challenge interaction; diagnostics {run_id}.",86400 if status!=429 else 3600)
+                                delay=random.SystemRandom().randint(8500,11500)
+                                emit(run_id,'pacing_pause',started,stage='page_settle',duration_ms=delay)
+                                page.wait_for_timeout(delay)
+                                phase='page_inspection'
+                                flags=classify_page(page.locator('body').inner_text(timeout=3000)[:20000],page.title(),[f.url for f in page.frames])
+                                emit(run_id,'page_inspected',started,**flags)
                                 challenge=inspect_challenge(page)
-                                emit(run_id,'interactive_outcome',started,outcome=outcome,**challenge)
-                                if outcome=='access_confirmed':status=200
-                            if status != 200:
-                                return fail('error',f"{query.name}: Leboncoin returned HTTP {status} on {sort} page {page_number}; diagnostics {run_id}.")
-                            if challenge['challenge_blocking']:
-                                return fail('challenge',f"{query.name}: challenge {challenge['challenge_kind']} on {sort} page {page_number}; handler {handler}; diagnostics {run_id}.",86400)
-                            phase='extraction'
-                            selector = 'a[href*="/ad/jeux_video/"]'
-                            try:
-                                page.locator(selector).first.wait_for(timeout=8000)
-                            except Exception:
-                                text = page.locator('body').inner_text().lower()
-                                flags=classify_page(text,page.title(),[f.url for f in page.frames])
-                                emit(run_id,'cards_missing',started,query=query.name,query_index=query_index,sort=sort,page=page_number,http_status=status,**flags)
-                                if not flags['empty_search_detected']:
-                                    return fail('format-change',f"{query.name}: no cards and no confirmed empty-results page on {sort} page {page_number}; diagnostics {run_id}; needs review.")
-                            rows = page.locator(selector).evaluate_all("""links => links.slice(0,200).map(a => {
-                                const article = a.closest('article');
-                                const readText = node => {
-                                    if (!node) return '';
-                                    const visible = (node.innerText || '').trim();
-                                    if (visible) return visible;
-                                    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
-                                    const parts = [];
-                                    while (walker.nextNode()) {
-                                        const textNode = walker.currentNode;
-                                        if (textNode.parentElement?.closest('style,script,noscript,template')) continue;
-                                        const value = (textNode.nodeValue || '').replace(/\\s+/g, ' ').trim();
-                                        if (value) parts.push(value);
+                                enabled=os.environ.get('LEBONCOIN_INTERACTIVE_SOLVER')=='true'
+                                handler=choose_handler(challenge['challenge_kind'],enabled)
+                                emit(run_id,'challenge_classified',started,handler=handler,**challenge)
+                                if handler=='wait' and status!=429:
+                                    phase='automatic_check'
+                                    until=min(deadline,time.monotonic()+12)
+                                    while time.monotonic()<until and challenge['challenge_blocking']:
+                                        page.wait_for_timeout(750)
+                                        challenge=inspect_challenge(page)
+                                    handler=choose_handler(challenge['challenge_kind'],enabled)
+                                    emit(run_id,'automatic_check_finished',started,handler=handler,**challenge)
+                                    if not challenge['challenge_blocking'] and page.locator('a[href*="/ad/jeux_video/"]:visible').count():status=200
+                                if handler in ('slider','image_slider') and status!=429:
+                                    phase='interactive_challenge'
+                                    solver=attempt_slide if handler=='slider' else attempt_image_slider
+                                    outcome=solver(page,emit,run_id,started)
+                                    challenge=inspect_challenge(page)
+                                    emit(run_id,'interactive_outcome',started,outcome=outcome,**challenge)
+                                    if outcome=='access_confirmed':status=200
+                                if status != 200:
+                                    return fail('error',f"{query.name}: Leboncoin returned HTTP {status} on {sort} page {page_number}; diagnostics {run_id}.")
+                                if challenge['challenge_blocking']:
+                                    return fail('challenge',f"{query.name}: challenge {challenge['challenge_kind']} on {sort} page {page_number}; handler {handler}; diagnostics {run_id}.",86400)
+                                phase='extraction'
+                                selector = 'a[href*="/ad/jeux_video/"]'
+                                try:
+                                    page.locator(selector).first.wait_for(timeout=8000)
+                                except Exception:
+                                    text = page.locator('body').inner_text().lower()
+                                    flags=classify_page(text,page.title(),[f.url for f in page.frames])
+                                    emit(run_id,'cards_missing',started,query=query.name,query_index=query_index,sort=sort,page=page_number,http_status=status,**flags)
+                                    if not flags['empty_search_detected']:
+                                        if flags['challenge_detected']:
+                                            # Possibly an anti-bot page: do not send the other searches after it.
+                                            return fail('format-change',f"{query.name}: possible anti-bot page on {sort} page {page_number}; diagnostics {run_id}; needs review.")
+                                        # Results exist, but none is a video game (thermal paste, for example).
+                                        other_category=page.locator('a[href*="/ad/"]').count()>0
+                                        emit(run_id,'no_game_cards',started,query_index=query_index,sort=sort,page_number=page_number,other_category=other_category)
+                                        if not other_category:
+                                            raise SkipSearch(f"{query.name}: no cards and no confirmed empty-results page on {sort} page {page_number}; diagnostics {run_id}; needs review.")
+                                        summary['other_category']=True
+                                rows = page.locator(selector).evaluate_all("""links => links.slice(0,200).map(a => {
+                                    const article = a.closest('article');
+                                    const readText = node => {
+                                        if (!node) return '';
+                                        const visible = (node.innerText || '').trim();
+                                        if (visible) return visible;
+                                        const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+                                        const parts = [];
+                                        while (walker.nextNode()) {
+                                            const textNode = walker.currentNode;
+                                            if (textNode.parentElement?.closest('style,script,noscript,template')) continue;
+                                            const value = (textNode.nodeValue || '').replace(/\\s+/g, ' ').trim();
+                                            if (value) parts.push(value);
+                                        }
+                                        return parts.join(' ');
+                                    };
+                                    let text = readText(article);
+                                    if (!text) {
+                                        let fallback = '';
+                                        for (let node = a, depth = 0; node && node !== document.body && depth < 10;
+                                             node = node.parentElement, depth += 1) {
+                                            const candidate = readText(node);
+                                            if (!candidate || candidate.length > 5000) continue;
+                                            const ids = new Set(Array.from(node.querySelectorAll('a[href*="/ad/jeux_video/"]'))
+                                                .map(link => new URL(link.href).pathname));
+                                            if (ids.size !== 1) continue;
+                                            if (!fallback) fallback = candidate;
+                                            if (/prix\\s*:/i.test(candidate)) { text = candidate; break; }
+                                        }
+                                        if (!text) text = fallback;
                                     }
-                                    return parts.join(' ');
-                                };
-                                let text = readText(article);
-                                if (!text) {
-                                    let fallback = '';
-                                    for (let node = a, depth = 0; node && node !== document.body && depth < 10;
-                                         node = node.parentElement, depth += 1) {
-                                        const candidate = readText(node);
-                                        if (!candidate || candidate.length > 5000) continue;
-                                        const ids = new Set(Array.from(node.querySelectorAll('a[href*="/ad/jeux_video/"]'))
-                                            .map(link => new URL(link.href).pathname));
-                                        if (ids.size !== 1) continue;
-                                        if (!fallback) fallback = candidate;
-                                        if (/prix\\s*:/i.test(candidate)) { text = candidate; break; }
-                                    }
-                                    if (!text) text = fallback;
-                                }
-                                return {url:a.href, title:(article?.getAttribute('aria-label') || '').trim(), text:text.slice(0,5000)};
-                            })""")
-                            emit(run_id,'cards_extracted',started,query_index=query_index,sort=sort,page_number=page_number,
-                                 count=len(rows),empty_text_count=sum(not row.get('text','').strip() for row in rows))
-                            reason=tracker.collect(rows,items)
-                            coverage.append({'query_index':query_index,'sort':sort,'page':page_number,'cards':len(rows),'stop':reason})
-                            sort_summary['pages']+=1;sort_summary['cards']+=len(rows)
-                            summary['pages']+=1;summary['cards']+=len(rows)
-                            sort_summary['stop_reason']=reason
-                            set_status(query=query.name,query_index=query_index,sort=sort,page=page_number,
-                                       stage='page_complete',cards_so_far=len(items),searches=summaries)
-                            emit(run_id,'pagination_page',started,**coverage[-1],unique_cards=len(items))
-                            if reason:
-                                sort_summary['status']='complete';break
-                        else:sort_summary['status']='complete'
+                                    return {url:a.href, title:(article?.getAttribute('aria-label') || '').trim(), text:text.slice(0,5000)};
+                                })""")
+                                emit(run_id,'cards_extracted',started,query_index=query_index,sort=sort,page_number=page_number,
+                                     count=len(rows),empty_text_count=sum(not row.get('text','').strip() for row in rows))
+                                reason=tracker.collect(rows,items)
+                                coverage.append({'query_index':query_index,'sort':sort,'page':page_number,'cards':len(rows),'stop':reason})
+                                sort_summary['pages']+=1;sort_summary['cards']+=len(rows)
+                                summary['pages']+=1;summary['cards']+=len(rows)
+                                sort_summary['stop_reason']=reason
+                                set_status(query=query.name,query_index=query_index,sort=sort,page=page_number,
+                                           stage='page_complete',cards_so_far=len(items),searches=summaries)
+                                emit(run_id,'pagination_page',started,**coverage[-1],unique_cards=len(items))
+                                if reason:
+                                    sort_summary['status']='complete';break
+                            else:sort_summary['status']='complete'
+                    except (SkipSearch, PlaywrightTimeout) as exc:
+                        # One search that cannot be read must not cost the others their check.
+                        # Refusals (HTTP 401/403/429, challenges) and launch problems still stop it all.
+                        if phase=='launch':raise
+                        message=(str(exc) if isinstance(exc,SkipSearch) else
+                                 f"{query.name}: Leboncoin page timed out during {phase}; diagnostics {run_id}.")
+                        summary['status']='format-change' if isinstance(exc,SkipSearch) else 'error'
+                        summary['message']=message
+                        for sort_state in summary['sorts'].values():
+                            if sort_state['status']=='running':sort_state['status']=summary['status']
+                        emit(run_id,'search_skipped',started,query_index=query_index,status=summary['status'],phase=phase)
+                        set_status(query=query.name,query_index=query_index,sort=None,page=None,
+                                   stage='query_skipped',cards_so_far=len(items),searches=summaries)
+                        continue
                     summary['status']='complete'
                     set_status(query=query.name,query_index=query_index,sort=None,page=None,
                                stage='query_complete',cards_so_far=len(items),searches=summaries)
-                emit(run_id,'check_completed',started,unique_cards=len(items),pages_fetched=len(coverage))
+                skipped=[s for s in summaries if s['status']!='complete']
+                if len(skipped)==len(summaries):
+                    return fail(skipped[0]['status'],skipped[0]['message'])
+                if not items and all(s.get('other_category') for s in summaries if s['status']=='complete'):
+                    # Not one game anywhere, only other listings: more likely a changed page.
+                    return fail('format-change',f'Only listings outside video games were found; diagnostics {run_id}; needs review.')
+                emit(run_id,'check_completed',started,unique_cards=len(items),pages_fetched=len(coverage),skipped=len(skipped))
                 set_status(running=False,stage='complete',ended_at=time.time(),status='experimental',
                            query=None,sort=None,page=None,cards_so_far=len(items),searches=summaries,error=None)
                 return {'status': 'experimental', 'message': f'Cheapest + newest: {len(coverage)} pages fetched, up to {request.pages} per search order.',

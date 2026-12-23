@@ -33,6 +33,7 @@ def setup_browser(monkeypatch, rows_for, blocked_page=None):
         def locator(self,*a):return self
         @property
         def first(self):return self
+        def count(self):return 0
         def wait_for(self,**kw):pass
         def inner_text(self,**kw):return ''
         def evaluate_all(self,*a):return rows_for(*seen[-1])
@@ -151,7 +152,93 @@ def test_failed_search_names_query_sort_page_and_preserves_partial_summary(monke
             yield context
     monkeypatch.setattr(browser,'browser_profile',profile)
     result=page(browser.Searches(queries=[{'name':'Elden Ring','budget':5000}]))
-    assert result['status']=='error'
+    assert result['status']=='format-change'
     assert 'Elden Ring' in result['message'] and 'price page 2' in result['message']
     assert result['searches'][0]['sorts']['price']['pages']==1
-    assert result['searches'][0]['status']=='error'
+    assert result['searches'][0]['status']=='format-change'
+
+
+UNREADABLE={'empty_search_detected':False,'challenge_detected':False,'consent_detected':False}
+
+def unreadable_search(monkeypatch, name, other_listings=0):
+    """Every search returns cards, except the named one: no game card, no "no results" text."""
+    from scripts import leboncoin_browser as browser
+    browser,seen=setup_browser(monkeypatch,lambda sort,page:[] if current['bad'] else [row(page+10*len(seen))])
+    current={'bad':False};original=browser.browser_profile
+    monkeypatch.setattr(browser,'classify_page',lambda *a,**kw:dict(UNREADABLE))
+    @contextmanager
+    def profile(*args):
+        with original(*args) as context:
+            page=context.pages[0];goto=page.goto
+            def navigate(url,**kw):
+                current['bad']=name in parse_qs(urlsplit(url).query)['text'][0]
+                return goto(url,**kw)
+            def wait(**kw):
+                if current['bad']:raise TimeoutError('No listing cards')
+            page.goto=navigate;page.wait_for=wait;page.count=lambda:other_listings
+            yield context
+    monkeypatch.setattr(browser,'browser_profile',profile)
+    return browser,seen
+
+GAMES=[{'name':n,'budget':5000} for n in ('Elden Ring','Thermal Paste','Black Myth')]
+
+def test_one_unreadable_search_does_not_cost_the_others_their_check(monkeypatch):
+    browser,seen=unreadable_search(monkeypatch,'Thermal Paste')
+    result=browser.search(browser.Searches(queries=GAMES))
+    assert result['status']=='experimental' and result['items']
+    assert [s['status'] for s in result['searches']]==['complete','format-change','complete']
+    assert 'Thermal Paste' in result['searches'][1]['message']
+
+def test_results_outside_video_games_count_as_no_match(monkeypatch):
+    browser,seen=unreadable_search(monkeypatch,'Thermal Paste',other_listings=12)
+    result=browser.search(browser.Searches(queries=GAMES))
+    assert result['status']=='experimental'
+    assert [s['status'] for s in result['searches']]==['complete']*3
+    assert result['searches'][1]['cards']==0
+
+def test_only_other_categories_everywhere_is_reported_as_a_changed_page(monkeypatch):
+    browser,seen=unreadable_search(monkeypatch,'',other_listings=12)
+    result=browser.search(browser.Searches(queries=GAMES))
+    assert result['status']=='format-change' and result['items']==[]
+
+def test_all_searches_unreadable_is_still_a_failure(monkeypatch):
+    browser,seen=unreadable_search(monkeypatch,'')
+    result=browser.search(browser.Searches(queries=GAMES))
+    assert result['status']=='format-change' and len(result['searches'])==3
+
+def test_page_timeout_skips_only_that_search(monkeypatch):
+    browser,seen=setup_browser(monkeypatch,lambda sort,page:[row(page+10*len(seen))])
+    original=browser.browser_profile
+    @contextmanager
+    def profile(*args):
+        with original(*args) as context:
+            page=context.pages[0];goto=page.goto
+            def navigate(url,**kw):
+                if 'Thermal' in url:raise browser.PlaywrightTimeout('slow')
+                return goto(url,**kw)
+            page.goto=navigate
+            yield context
+    monkeypatch.setattr(browser,'browser_profile',profile)
+    result=browser.search(browser.Searches(queries=GAMES))
+    assert result['status']=='experimental'
+    assert [s['status'] for s in result['searches']]==['complete','error','complete']
+
+@pytest.mark.parametrize('failures,expected',[(1,'experimental'),(2,'error')])
+def test_browser_start_is_tried_twice(monkeypatch,failures,expected):
+    browser,seen=setup_browser(monkeypatch,lambda sort,page:[row(page)])
+    original=browser.browser_profile;starts=[]
+    @contextmanager
+    def profile(*args):
+        starts.append(1)
+        if len(starts)<=failures:raise RuntimeError('Ordinary Chromium startup timed out')
+        with original(*args) as context:yield context
+    monkeypatch.setattr(browser,'browser_profile',profile)
+    monkeypatch.setattr(browser.time,'sleep',lambda _:None)
+    result=browser.search(browser.Searches(queries=GAMES[:1]))
+    assert result['status']==expected and len(starts)==2
+
+def test_possible_anti_bot_page_stops_the_whole_check(monkeypatch):
+    browser,seen=unreadable_search(monkeypatch,'Elden')
+    monkeypatch.setattr(browser,'classify_page',lambda *a,**kw:{**UNREADABLE,'challenge_detected':True})
+    result=browser.search(browser.Searches(queries=GAMES))
+    assert result['status']=='format-change' and len(result['searches'])==1
